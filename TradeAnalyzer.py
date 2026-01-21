@@ -1,0 +1,167 @@
+﻿import MetaTrader5 as mt5 
+import pandas as pd
+import numpy as np
+import datetime
+import openai
+import time
+import json
+
+# Import indicators
+from indicators import EMA, SMA, MACD, RSI, BollingerBands, ADX, VolumeAnalysis, TrendStrength, ATR, Fractals, StochasticOscillator, CandlestickAnalysis
+
+class TradeAnalyzer:
+    def __init__(self, symbol="XAUUSD", timeframe=mt5.TIMEFRAME_H1, days=40, initial_balance=1000):
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.days = days
+        self.data = None
+        self.timeframe_label = self.get_timeframe_label()
+        self.initial_balance = initial_balance
+        self.current_balance = initial_balance
+        self.total_profit = 0
+        self.total_trades = 0
+        openai.api_key = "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"
+
+    def get_timeframe_label(self):
+        return {
+            mt5.TIMEFRAME_M15: "15-minute",
+            mt5.TIMEFRAME_H1: "1-hour",
+            mt5.TIMEFRAME_H4: "4-hour"
+        }.get(self.timeframe, str(self.timeframe))
+
+    def fetch_historical_data(self):
+        print(f"[INFO] Fetching historical data for {self.symbol} on {self.timeframe_label} timeframe...")
+        utc_from = datetime.datetime.now() - datetime.timedelta(days=self.days)
+        rates = mt5.copy_rates_from(self.symbol, self.timeframe, utc_from, self.days * 24 * 4)
+        if rates is None or len(rates) == 0:
+            print(f"[ERROR] No data returned for {self.symbol} on {self.timeframe_label}")
+            return None
+        df = pd.DataFrame(rates)
+        df['time'] = pd.to_datetime(df['time'], unit='s')
+        df.set_index('time', inplace=True)
+        self.data = df
+        print(f"[INFO] Retrieved {len(df)} candles.")
+        return df
+
+    def calculate_indicators(self):
+        if self.data is None:
+            print("[ERROR] No data to calculate indicators.")
+            return None
+
+        try:
+            self.data['RSI'] = RSI.calculate(self.data['close'])
+            self.data['EMA20'] = EMA.calculate(self.data['close'], period=20)
+            self.data['SMA50'] = SMA.calculate(self.data['close'], period=50)
+            self.data['MACD'], self.data['MACD_signal'] = MACD.calculate(self.data['close'])
+            self.data['Upper_BB'], self.data['Lower_BB'] = BollingerBands.calculate(self.data['close'])
+            self.data['ADX'] = ADX.calculate(self.data['high'], self.data['low'], self.data['close'])
+            self.data['ATR'] = ATR.calculate(self.data['high'], self.data['low'], self.data['close'])
+            self.data['Volume_Avg'], self.data['Volume_Spike'] = VolumeAnalysis.calculate(self.data['tick_volume'])
+            self.data['Trend_Strength'] = TrendStrength.calculate(self.data['close'])
+            self.data['Fractal_High'], self.data['Fractal_Low'] = Fractals.calculate(self.data['high'], self.data['low'])
+            self.data['Stoch_K'], self.data['Stoch_D'] = StochasticOscillator.calculate(self.data['high'], self.data['low'], self.data['close'])
+            candle_signals = CandlestickAnalysis.calculate(self.data['open'], self.data['high'], self.data['low'], self.data['close'])
+            self.data.update(candle_signals)
+            print("[INFO] All indicators calculated successfully.")
+        except Exception as e:
+            print(f"[ERROR] Indicator calculation failed: {e}")
+
+        return self.data
+
+    def analyze_with_openai(self):
+        print("[INFO] Sending data to OpenAI for strategy analysis...")
+        df_sample = self.data.tail(100).copy()
+        df_sample.reset_index(inplace=True)
+
+        try:
+            preview_data = df_sample[[
+                'time', 'open', 'high', 'low', 'close',
+                'RSI', 'MACD', 'MACD_signal', 'ADX',
+                'EMA20', 'Upper_BB', 'Lower_BB',
+                'Volume_Spike', 'Trend_Strength'
+            ]].to_dict(orient='records')
+        except KeyError as e:
+            print(f"[ERROR] Missing indicator for OpenAI analysis: {e}")
+            return None
+
+        prompt = f"""
+You are a trading strategy expert.
+Analyze the following data for {self.symbol} on {self.timeframe_label} timeframe.
+Generate a profitable trading strategy using RSI, MACD, ADX, Bollinger Bands, Volume Spike, and Trend Strength.
+Provide clear entry/exit rules and expected trade direction.
+
+Sample Data:
+{preview_data}
+"""
+
+        try:
+            response = openai.ChatCompletion.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": "You are a helpful trading assistant."},
+                    {"role": "user", "content": prompt}
+                ]
+            )
+            strategy = response['choices'][0]['message']['content']
+            print("\n[STRATEGY GENERATED BY OPENAI]\n", strategy)
+            return strategy
+        except Exception as e:
+            print("[ERROR] Failed to get response from OpenAI:", e)
+            return None
+
+    def save_strategy(self, strategy):
+        if strategy is None:
+            print("[ERROR] No strategy to save.")
+            return
+        date_str = datetime.datetime.now().strftime("%Y-%m-%d")
+        strategy_filename = f"strategy_{self.symbol}_{date_str}.json"
+        try:
+            with open(strategy_filename, 'w') as f:
+                json.dump({"strategy": strategy}, f)
+            print(f"[INFO] Strategy saved as {strategy_filename}")
+        except Exception as e:
+            print(f"[ERROR] Failed to save strategy: {e}")
+
+    def record_trade(self, entry_price, exit_price, position_size):
+        profit_or_loss = (exit_price - entry_price) * position_size
+        self.total_profit += profit_or_loss
+        self.total_trades += 1
+        self.current_balance += profit_or_loss
+
+    def print_results(self):
+        print(f"\n[RESULTS] Timeframe: {self.timeframe_label}")
+        print(f"Total Profit/Loss: ${self.total_profit:.2f}")
+        print(f"Percentage Profit/Loss: {((self.total_profit / self.initial_balance) * 100):.2f}%")
+        print(f"Final Balance: ${self.current_balance:.2f}")
+
+    def run_simulation(self):
+        if not mt5.initialize():
+            print("[MT5 ERROR] Initialization failed")
+            return
+
+        self.fetch_historical_data()
+        self.calculate_indicators()
+        strategy = self.analyze_with_openai()
+        self.save_strategy(strategy)
+
+        for i in range(len(self.data) - 1):
+            entry_price = self.data['close'][i]
+            exit_price = self.data['close'][i+1]
+            position_size = 0.1
+            self.record_trade(entry_price, exit_price, position_size)
+
+        self.print_results()
+        mt5.shutdown()
+        return strategy
+
+
+if __name__ == "__main__":
+    timeframes = [mt5.TIMEFRAME_M15, mt5.TIMEFRAME_H1, mt5.TIMEFRAME_H4]
+
+    for tf in timeframes:
+        print("\n==============================")
+        print(f"[SIMULATING] Timeframe: {tf}")
+        print("==============================")
+        analyzer = TradeAnalyzer(timeframe=tf, days=40)
+        analyzer.run_simulation()
+        time.sleep(2)
